@@ -1,0 +1,1882 @@
+import { useEffect, useRef } from 'react';
+import { type FigureSun, NO_FIGURE_SUN, figureSlopeScale, figureSun } from '../lib/contact-shadow';
+import { floorKeepOut } from '../lib/floor-keep-out';
+import { type NpcBody, type NpcHandOff, type PlayerBody, createNpcBody, moveNpcBody, seatTakenByPlayer } from '../lib/npc-bodies';
+// Garden walkers (#913).
+import { type NpcBuilding, findGardenSeats, findGardenSpots, gardenNavInput, gardenOpen, gardenSignature, indoorOnly, onTheLot } from '../lib/npc-garden';
+import {
+  type NeedKind,
+  type NeedSpot,
+  type NpcNeeds,
+  decayNeeds,
+  findNeedSpots,
+  pickMealSpot,
+  pickNeedSpot,
+  randomNeeds,
+  refillNeed,
+  sitsToEat,
+} from '../lib/npc-needs';
+import {
+  MAX_PATH_POINTS,
+  NPC_RADIUS,
+  type NpcNav,
+  buildNpcNav,
+  cellAt,
+  cellX,
+  cellZ,
+  cutOffOutside,
+  findNpcPath,
+  isFreeAt,
+  nearestFreeCell,
+  nearestIndoorCell,
+  npcGroundY,
+  npcNavSignature,
+  pickDestination,
+  randomFreeCell,
+} from '../lib/npc-path';
+import { type NeedBias, NO_BIAS, isSleepHour, needBias } from '../lib/npc-schedule';
+import { type NpcSeat, findNpcSeats, isBedType } from '../lib/npc-seats';
+import { floorElevation } from '../lib/storeys';
+import { type WalkerPosition, resolveWalkerStep } from '../lib/walk-collision';
+import { WALKER_CARD_INTERVAL, type WalkerCards, type WalkerDoing, bubbleNeed, strandedNeeds } from '../lib/walker-card';
+import { disposeObject } from '../three/builder-utils';
+import { type HumanFigureRig, buildHumanFigure, poseWalk } from '../three/builders/human-figure';
+import { type FigureContacts, createFigureContacts, detachFigureContact, figureSunOf, groundFigureContact } from '../three/contact-shadow';
+import { computeSkyProfile } from '../three/lighting';
+import { type NeedBubble, type NeedBubbleAtlas, buildNeedBubble, createNeedBubbleAtlas, showNeedBubble } from '../three/need-bubbles';
+import {
+  PEOPLE_CLIPS,
+  SIT_HIP_BACK,
+  SIT_SURFACE_HEIGHT,
+  WALK_CLIP_SPEED,
+  type PeopleModel,
+  clonePerson,
+  findClip,
+  getPeopleModel,
+} from '../three/people-model';
+import { lookForSeed } from '../three/people-outfits';
+import { useReducedMotion } from './use-reduced-motion';
+import type { FurnitureItem, InteriorWall, Weather } from '../lib/types';
+import type { FrameBudget } from '../three/frame-budget';
+import type * as ThreeNS from 'three';
+
+type ThreeModule = typeof import('../three/three-runtime');
+
+
+const NPC_TAG = 'npc';
+
+/**
+ * What a walker is doing. `walk` follows its route and stops when the way
+ * ahead is blocked; the seat modes walk the last stretch into a seat
+ * (ignoring its footprint), turn, sit, and later get up and step back out.
+ */
+export type NpcMode =
+  | 'walk'
+  | 'pause'
+  | 'blocked'
+  | 'settle'
+  | 'turn'
+  | 'sitDown'
+  | 'seated'
+  | 'standUp'
+  | 'leaveSeat';
+
+export interface NpcState {
+  group: ThreeNS.Group;
+  position: { x: number; z: number };
+  speed: number;
+  /** Height relative to the 1.75 m figure. */
+  scale: number;
+  mode: NpcMode;
+  /** Walk-cycle phase driving the procedural limb swing. */
+  phase: number;
+  /** Seconds left in the current timed mode (pause, blocked, sitting). */
+  pause: number;
+  /**
+   * Rigged figure only: seconds a stop keeps repainting while the pose
+   * settles from the stride into the standing pose (#400).
+   */
+  repaintSettle: number;
+  /** The seat this walker has claimed, from heading for it until it has left. */
+  seat: NpcSeat | null;
+  /** The spot the seat modes walk straight to (into the seat and back out). */
+  target: { x: number; z: number };
+  /** How far the root is lifted while sitting (seats higher than the clip's). */
+  lift: number;
+  /** Procedural figure only. */
+  rig: HumanFigureRig | null;
+  /** Rigged figure only: the mixer and its walk / standing clips. */
+  anim: NpcAnimation | null;
+  /** The route to the current destination, as x, z pairs (#452). */
+  path: Float32Array;
+  pathLength: number;
+  /** The waypoint being walked to. */
+  pathIndex: number;
+  /**
+   * The nav cell the route leads to, -1 for none. A route longer than the
+   * path buffer stops short of it, and is continued from there.
+   */
+  destination: number;
+  /** Where the destination cell's centre is. */
+  goal: { x: number; z: number };
+  /** Heading that faces the furniture at the destination; NaN for open floor. */
+  arrivalHeading: number;
+  /** Heading to turn to while standing at a stop (the last arrival's); NaN keeps the current one. */
+  standHeading: number;
+  /** Seconds spent walking without getting anywhere; past `STUCK_SECONDS` it gives up. */
+  stuck: number;
+  /** What the player bumps into and can't sit on (#585); moved with the walker every step. */
+  body: NpcBody;
+  /** Hunger, energy, fun and hygiene, running down (#617, #904). */
+  needs: NpcNeeds;
+  /** The need the trip under way (or the seat headed for) is to meet; null for a wander. */
+  seeking: NeedKind | null;
+  /** The need being met at this stop or in this seat, topped up while it lasts. */
+  using: NeedKind | null;
+  /** Sleeping in a bed or on a sofa at night (#907): up after `SLEEP_SECONDS`, at morning, or for the player. */
+  asleep: boolean;
+  /** #906: the walker's card id (its group's `userData.walkerId`), its name's seed, and its thought bubble. */
+  id?: number;
+  nameSeed?: number;
+  bubble?: NeedBubble;
+  /** #906: the needs nothing it can reach meets (`strandedNeeds`), refreshed at each stop and floor edit. */
+  stranded?: number;
+}
+
+export interface NpcAnimation {
+  mixer: ThreeNS.AnimationMixer;
+  walk: ThreeNS.AnimationAction;
+  stand: ThreeNS.AnimationAction[];
+  /** Played now and then at a stop: dance, reach, pick something up. */
+  activities?: ThreeNS.AnimationAction[];
+  /** One-shot clips for using things (#617): reaching into the fridge, taking a book. */
+  interact?: ThreeNS.AnimationAction | null;
+  pickUp?: ThreeNS.AnimationAction | null;
+  sit?: NpcSitAnimation | null;
+  current: ThreeNS.AnimationAction;
+}
+
+export interface NpcSitAnimation {
+  down: ThreeNS.AnimationAction;
+  idle: ThreeNS.AnimationAction[];
+  up: ThreeNS.AnimationAction;
+}
+
+/** A storey's seats by `NpcSeat.key`. */
+export type NpcSeats = ReadonlyMap<string, NpcSeat>;
+const EMPTY_SEATS: NpcSeats = new Map();
+
+const FADE_SECONDS = 0.35;
+/** Close enough to a waypoint to head for the next one. */
+const WAYPOINT_REACHED = 0.15;
+/** How fast a walker turns (radians per second): it rounds corners, never snaps. */
+const TURN_RATE = 7;
+/** Under this fraction of the intended stride counts as not getting anywhere. */
+const STUCK_PROGRESS = 0.25;
+const STUCK_SECONDS = 2;
+/** Walkers don't pick a stop closer than this to another's. */
+const PERSONAL_SPACE = 0.9;
+const EMPTY_WALLS: readonly InteriorWall[] = [];
+/** Another walker this close and roughly ahead stops this one. */
+const BLOCKING_GAP = 0.85;
+/** A walker and the player (0.3 m) never come closer than this, centre to centre (#585). */
+const PLAYER_GAP = NPC_RADIUS + 0.3;
+/** New walkers appear at least this far from the player (#585), in the tries it takes. */
+const SPAWN_CLEARANCE = 1.2;
+const SPAWN_TRIES = 24;
+/** cos of the half-angle of the cone a walker watches for other people. */
+const NPC_VIEW_COS = 0.6;
+const BLOCKED_SECONDS = [0.7, 1.4] as const;
+const ACTIVITY_CHANCE = 0.4;
+const SEAT_CHANCE = 0.35;
+const SEATED_SECONDS = [5, 11] as const;
+/** A rest in the sofa or a programme on TV takes longer than a sit down (#617). */
+const SEATED_USE_SECONDS = [8, 14] as const;
+/**
+ * A night's sleep, in real seconds (#907): then the sleeper gets up and
+ * wanders a while, so a fixed night clock doesn't pin everyone in bed.
+ */
+const SLEEP_SECONDS = [60, 90] as const;
+/** The player standing this close to a sleeper's spot (m) wakes it: the bed is theirs (#907). */
+const PLAYER_WAKE_GAP = 1.2;
+/** Standing at something that meets a need with no clip to play: the TV, or a procedural figure. */
+const STAND_USE_SECONDS = [4, 7] as const;
+const NO_SPOTS: readonly NeedSpot[] = [];
+/** Re-plans tried, after a wait, for a way that isn't blocked. */
+const UNBLOCK_TRIES = 12;
+/** Close enough to the spot inside a seat (or back out of it). */
+const SEAT_SPOT_REACHED = 0.01;
+
+/** What `stepNpcs` found changed this frame. */
+export const NPC_STILL = 0;
+/** A pose changed: repaint. */
+export const NPC_REPAINT = 1;
+/**
+ * A walker moved: repaint. Walkers cast no shadow (#670), so a move never
+ * recomputes the shadow map, which only static casters fill.
+ */
+export const NPC_MOVED_REPAINT = 2;
+type NpcChange = typeof NPC_STILL | typeof NPC_REPAINT | typeof NPC_MOVED_REPAINT;
+
+export interface UseNpcsOptions {
+  enabled: boolean;
+  /** Walkers per storey. */
+  count?: number;
+  threeModuleRef: React.MutableRefObject<ThreeModule | null>;
+  sceneRef: React.MutableRefObject<ThreeNS.Scene | null>;
+  /**
+   * The building: its storeys' items, partitions and keep-out (porch,
+   * stairwells, the corner cut) are what the walkers walk around; on the
+   * ground storey the lot, its surfaces and the street too (#913).
+   */
+  building: NpcBuilding;
+  /**
+   * The storeys drawn now, as an inclusive range of indices (#580). Their
+   * walkers are shown and walk; a storey drawn for the first time gets its
+   * walkers then. The others' walkers are parked, hidden, where they stood.
+   */
+  shownFrom: number;
+  shownTo: number;
+  /**
+   * True once people.glb has loaded. Flipping it re-spawns the walkers as
+   * rigged figures; until then (or if it never loads) they're procedural.
+   */
+  riggedModelReady?: boolean;
+  /** Request a render on the next animation frame (render-on-demand). */
+  invalidate?: () => void;
+  /** The scene's frame budget the walk runs on (#671). */
+  addDecorativeStep: FrameBudget['add'];
+  /**
+   * Shared with the walkthrough (#585): the walkers read where the player
+   * stands and sits, and publish their own bodies for the player's resolve.
+   */
+  handOff?: NpcHandOff;
+  /**
+   * The hour of the day the walkers keep (#907), read every step: a ref
+   * written by a store subscription, so a clock tick never re-runs the
+   * spawn effect. NaN or absent: no clock.
+   */
+  clock?: { readonly current: number };
+  /**
+   * Calls `listener` whenever the hour changes, after `clock` has it (#670):
+   * the walkers' sun streaks follow the hour even with no walk step running
+   * (reduced motion). Returns the unsubscribe.
+   */
+  subscribeClock?: (listener: () => void) => () => void;
+  /** The walker card (#906): a tap selects a walker, and the walk publishes its needs at 2 Hz. */
+  cards?: WalkerCards;
+  /** Photo mode (#906): the thought bubbles stay hidden, so photos stay clean. */
+  hideBubbles?: boolean;
+  /** The weather (#913): in rain or snow the walkers keep out of the garden. */
+  weather?: Weather;
+  /**
+   * A household moving in (#1030): while set, the ground storey's walkers
+   * are `count` people who appear at `at` (outside the front door) and walk
+   * in, and no other storey spawns any. A new `key` brings them in again.
+   */
+  arrival?: NpcArrival | null;
+}
+
+/** Who walks in, and from where (#1030). */
+export interface NpcArrival {
+  readonly key: number;
+  readonly count: number;
+  readonly at: { readonly x: number; readonly z: number };
+}
+
+/**
+ * One storey's walkers (#580), keyed by the floor's id: a floor switch, a
+ * climb in EXPLORE or a storey-height edit keeps them, and only a storey
+ * that is deleted (or walkers turned off) loses them.
+ */
+interface StoreyWalkers {
+  npcs: NpcState[];
+  nav: NpcNav | null;
+  /** `npcNavSignature` plus the footprint: equal ones build the same nav. */
+  signature: string | null;
+  seats: NpcSeats;
+  /** What on the floor meets the walkers' needs (#617), rebuilt with the seats. */
+  spots: readonly NeedSpot[];
+  /** The items the seats were found in, so a new array rebuilds them. */
+  seatItems: readonly FurnitureItem[] | null;
+  /** The seats and spots indoors, for while the garden is closed (#913); the same as `seats`/`spots` without a lot. */
+  indoor: { seats: NpcSeats; spots: readonly NeedSpot[] };
+  floorY: number;
+  /** The storey's index now: a floor added below moves it up. */
+  index: number;
+  shown: boolean;
+  /**
+   * Garden walkers (#913): the ground storey while another is drawn. Its
+   * walkers out on the lot (seen with the outside) keep walking and showing;
+   * those indoors stay parked, and one that comes in parks at the door.
+   */
+  outdoorsOnly: boolean;
+  /** The walkers stepped while `outdoorsOnly`, refilled each step (no allocation). */
+  outside: NpcState[];
+}
+
+/** What the walkers need from the scene while they exist. */
+interface NpcStage {
+  THREE: ThreeModule;
+  scene: ThreeNS.Scene;
+  people: PeopleModel | null;
+  /** The thought bubbles' atlas (#906), freed with the walkers. */
+  bubbles: NeedBubbleAtlas | null;
+  /** The discs under the walkers' feet (#670), freed with the walkers. */
+  contacts: FigureContacts | null;
+  /** The next walker's look and name seed (#906): in order across the house, so no two share a name. */
+  nextSeed: number;
+}
+
+/**
+ * Sprinkles a few human figures onto each storey that is drawn and walks
+ * them around its furniture, partitions, stairs and keep-out between spots
+ * worth stopping at (#452). Each storey's walkers are spawned once, the
+ * first time it is drawn (#580); editing the floor re-routes them (and steps
+ * any the edit landed on into free space) without respawning, and a storey
+ * that stops being drawn parks its walkers, hidden, until it is drawn again.
+ */
+export function useNpcs(options: UseNpcsOptions): void {
+  const {
+    enabled, count = 3, threeModuleRef, sceneRef, building, shownFrom, shownTo,
+    riggedModelReady = false, invalidate, addDecorativeStep, handOff, clock, subscribeClock, cards, hideBubbles = false, weather,
+    arrival = null,
+  } = options;
+  // A household moving in (#1030) is everyone there is: no storey spawns strangers meanwhile.
+  const spawnCount = arrival ? 0 : count;
+  const reducedMotion = useReducedMotion();
+  const storeysRef = useRef(new Map<string, StoreyWalkers>());
+  const stageRef = useRef<NpcStage | null>(null);
+  // Photo mode (#906): read as the bubbles' atlas is made.
+  const hideBubblesRef = useRef(hideBubbles);
+  hideBubblesRef.current = hideBubbles;
+  // Read by `sync`, which runs from both effects below.
+  const inputsRef = useRef({ building, shownFrom, shownTo, count: spawnCount, invalidate, handOff, clock, subscribeClock, cards, weather });
+  inputsRef.current = { building, shownFrom, shownTo, count: spawnCount, invalidate, handOff, clock, subscribeClock, cards, weather };
+
+  // #670: points the walkers' sun streaks at the sun of the hour and the
+  // weather now; true when they changed (repaint). Set by the lifecycle effect.
+  const sunRef = useRef<() => boolean>(() => false);
+
+  // Brings the storeys' walkers in line with the building and the storeys
+  // drawn: spawn, re-route, re-seat, lift or lower, show or park, remove.
+  const syncRef = useRef<() => void>(() => {});
+  syncRef.current = () => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const inputs = inputsRef.current;
+    const player = inputs.handOff?.player.present ? inputs.handOff.player : null;
+    // Garden walkers (#913): spawned and re-routed with the garden as it is now.
+    const open = gardenOpen(inputs.weather, inputs.clock?.current ?? Number.NaN);
+    if (syncNpcStoreys(storeysRef.current, stage, inputs.building, inputs.shownFrom, inputs.shownTo, inputs.count, player, open)) {
+      inputs.invalidate?.();
+    }
+    // The hour may have moved on with no step to see it (reduced motion).
+    if (sunRef.current()) inputs.invalidate?.();
+    if (inputs.handOff) publishBodies(inputs.handOff, storeysRef.current);
+    // A walker parked or gone closes its card, with or without a step (reduced motion).
+    if (inputs.cards && inputs.cards.selected() !== null) publishCard(inputs.cards, storeysRef.current);
+  };
+
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const THREE = threeModuleRef.current;
+    const scene = sceneRef.current;
+    if (!THREE || !scene) return undefined;
+    const storeys = storeysRef.current;
+    const bubbles = createNeedBubbleAtlas(THREE);
+    bubbles.hidden = hideBubblesRef.current;
+    const contacts = createFigureContacts(THREE);
+    stageRef.current = { THREE, scene, people: riggedModelReady ? getPeopleModel() : null, bubbles, contacts, nextSeed: 0 };
+    // #670: the walkers' sun streaks follow the hour and the weather, set
+    // only when either changes: from the walk step, the clock's own
+    // subscription and the weather (so reduced motion's standing walkers
+    // follow too), each streak cut to where it can reach from its walker.
+    let sunKey = '';
+    const followSun = (): boolean => {
+      const hour = inputsRef.current.clock?.current ?? Number.NaN;
+      const weather = inputsRef.current.weather ?? 'clear';
+      const key = `${hour}|${weather}`;
+      if (key === sunKey) return false;
+      sunKey = key;
+      if (!contacts.setSun(walkerSun(hour, weather))) return false;
+      for (const storey of storeys.values()) {
+        if (storey.nav) for (const npc of storey.npcs) groundContact(npc, storey.nav, storey.floorY);
+      }
+      return true;
+    };
+    sunRef.current = followSun;
+    followSun();
+    const stopClock = inputsRef.current.subscribeClock?.(() => {
+      if (followSun()) inputsRef.current.invalidate?.();
+    });
+    // Spawns, and poses, the walkers of the storeys drawn now, outside the
+    // budget: a paused one (a hidden tab adopting another tab's house) would
+    // leave them unposed until it runs.
+    syncRef.current();
+
+    // The open walker card (#906): filled at once on a tap, then twice a second.
+    let cardClock = 0;
+    const fillCard = () => {
+      const shownCards = inputsRef.current.cards;
+      if (shownCards && shownCards.selected() !== null) publishCard(shownCards, storeys);
+    };
+    const stopCards = inputsRef.current.cards?.subscribe(() => {
+      if (inputsRef.current.cards?.snapshot() === null) fillCard();
+    });
+    // One step of the walk, on the scene's frame budget (#671); true asks for
+    // a repaint. Parked storeys don't step.
+    const step = (delta: number): boolean => {
+      let change: NpcChange = NPC_STILL;
+      const seen = inputsRef.current.handOff?.player;
+      const hour = inputsRef.current.clock?.current ?? Number.NaN;
+      const open = gardenOpen(inputsRef.current.weather, hour);
+      for (const storey of storeys.values()) {
+        if ((!storey.shown && !storey.outdoorsOnly) || !storey.nav || storey.npcs.length === 0) continue;
+        // Garden walkers (#913): a closed garden leaves its seats and spots out.
+        const using = open ? storey : storey.indoor;
+        if (storey.nav.outdoorOpen !== open) {
+          storey.nav.outdoorOpen = open;
+          // What each walker can't find changes with it (#906).
+          if (storey.nav.outdoor) for (const npc of storey.npcs) refreshStranded(npc, storey.nav, using.spots);
+        }
+        // The player is one more person on its own storey (#585).
+        const player = seen?.present && seen.floorIndex === storey.index ? seen : null;
+        // (Not the parked walkers of a storey not drawn, #913.)
+        if (storey.shown && revealHeld(storey.npcs, player)) {
+          change = NPC_MOVED_REPAINT;
+          const shared = inputsRef.current.handOff;
+          if (shared) publishBodies(shared, storeys);
+        }
+        // Repaint only when a pose changed. Walkers cast no shadow (#670):
+        // their steps never recompute the shadow map (#400, #668).
+        if (storey.shown) {
+          change = Math.max(change, stepNpcs(storey.npcs, delta, storey.nav, storey.floorY, Math.random, using.seats, player, using.spots, hour)) as NpcChange;
+          continue;
+        }
+        // Garden walkers (#913), their storey not drawn: only those out on the lot walk.
+        const outside = storey.outside;
+        outside.length = 0;
+        for (const npc of storey.npcs) if (npc.group.visible) outside.push(npc);
+        if (outside.length === 0) continue;
+        change = Math.max(change, stepNpcs(outside, delta, storey.nav, storey.floorY, Math.random, using.seats, player, using.spots, hour)) as NpcChange;
+        if (parkComingIn(outside, storey.nav)) {
+          change = NPC_MOVED_REPAINT;
+          const shared = inputsRef.current.handOff;
+          if (shared) publishBodies(shared, storeys);
+        }
+      }
+      if (followSun() && change === NPC_STILL) change = NPC_REPAINT;
+      cardClock += delta;
+      if (cardClock >= WALKER_CARD_INTERVAL) {
+        cardClock = 0;
+        fillCard();
+      }
+      return change !== NPC_STILL;
+    };
+    // Reduced motion (#436): the spawn pose is all; they stand where they
+    // spawned, with no loop and no wandering.
+    const removeStep = reducedMotion ? () => {} : addDecorativeStep(step);
+
+    return () => {
+      removeStep();
+      stopClock?.();
+      sunRef.current = () => false;
+      stopCards?.();
+      inputsRef.current.cards?.close();
+      for (const storey of storeys.values()) removeNpcs(scene, storey.npcs);
+      storeys.clear();
+      bubbles.dispose();
+      contacts.dispose();
+      const shared = inputsRef.current.handOff;
+      if (shared) shared.bodies = [];
+      stageRef.current = null;
+      // Nothing else consumes showNpcs, so without an explicit repaint the
+      // removed NPCs stay painted in the last frame until something
+      // unrelated invalidates (#119).
+      invalidate?.();
+    };
+  }, [enabled, riggedModelReady, invalidate, addDecorativeStep, threeModuleRef, sceneRef, reducedMotion]);
+
+  // Declared after the lifecycle effect: a re-spawn (the rigged model
+  // arriving) has already happened when this runs.
+  useEffect(() => {
+    syncRef.current();
+  }, [building, shownFrom, shownTo, spawnCount]);
+
+  // The household walks in (#1030): after the lifecycle and sync effects,
+  // and on the lifecycle's own keys too, so a re-spawn (the rigged model
+  // arriving) brings them in again rather than leaving nobody.
+  const arrivalKey = arrival?.key ?? null;
+  const arrivalRef = useRef(arrival);
+  arrivalRef.current = arrival;
+  // The key the household last came in under: when the arrival ends, the
+  // ground storey's walkers go back to the usual ones (review #4).
+  const arrivedRef = useRef<number | null>(null);
+  useEffect(() => {
+    const coming = arrivalRef.current;
+    const stage = stageRef.current;
+    if (!enabled || !stage) {
+      arrivedRef.current = null;
+      return;
+    }
+    if (!coming) {
+      if (arrivedRef.current === null) return;
+      arrivedRef.current = null;
+      if (departHousehold(storeysRef.current, stage, inputsRef.current.building)) syncRef.current();
+      return;
+    }
+    arrivedRef.current = coming.key;
+    if (arriveHousehold(storeysRef.current, stage, inputsRef.current.building, coming)) {
+      const shared = inputsRef.current.handOff;
+      if (shared) publishBodies(shared, storeysRef.current);
+      // Walkers cast no shadow (#670): a repaint is all they need.
+      inputsRef.current.invalidate?.();
+    }
+  }, [arrivalKey, enabled, riggedModelReady, invalidate, addDecorativeStep, threeModuleRef, sceneRef, reducedMotion]);
+
+  // #670: a weather change turns the sun streaks at once, step or no step.
+  useEffect(() => {
+    if (sunRef.current()) inputsRef.current.invalidate?.();
+  }, [weather]);
+
+  // Photo mode hides the bubbles (#906) at once, step or no step.
+  useEffect(() => {
+    const atlas = stageRef.current?.bubbles;
+    if (!atlas || atlas.hidden === hideBubbles) return;
+    atlas.hidden = hideBubbles;
+    let changed = false;
+    for (const storey of storeysRef.current.values()) for (const npc of storey.npcs) if (refreshBubble(npc)) changed = true;
+    if (changed) inputsRef.current.invalidate?.();
+  }, [hideBubbles, enabled, riggedModelReady]);
+}
+
+/** Show or hide a walker's bubble for what it needs now (#906); true when what is drawn changed. */
+function refreshBubble(npc: NpcState): boolean {
+  if (!npc.bubble) return false;
+  // Every step: one scratch, no allocation.
+  doingScratch.asleep = npc.asleep;
+  doingScratch.seated = inSeat(npc);
+  doingScratch.seeking = npc.seeking;
+  doingScratch.using = npc.using;
+  return showNeedBubble(npc.bubble, bubbleNeed(npc.needs, npc.stranded ?? 0, doingScratch), doingScratch.seated);
+}
+const doingScratch: WalkerDoing = { asleep: false, seated: false, seeking: null, using: null };
+
+/**
+ * Which needs nothing the walker can reach meets (#906): a spot it can
+ * stand at or (a rigged figure) sit in, in its own region of the floor.
+ * Occupancy is left out: a fridge in use is still there.
+ */
+function refreshStranded(npc: NpcState, nav: NpcNav, spots: readonly NeedSpot[]): void {
+  const from = standingCell(npc, nav);
+  if (from < 0) return;
+  const region = nav.region[from];
+  const sits = Boolean(npc.anim?.sit);
+  npc.stranded = strandedNeeds(
+    spots,
+    (spot) => (spot.seatKey === null || sits) && isFreeAt(nav, spot.x, spot.z) && nav.region[cellAt(nav, spot.x, spot.z)] === region
+  );
+}
+
+/** The selected walker's card (#906), from the shown walkers; a walker gone or parked closes it. */
+function publishCard(cards: WalkerCards, storeys: ReadonlyMap<string, StoreyWalkers>): void {
+  const id = cards.selected();
+  for (const storey of storeys.values()) {
+    if (!storey.shown && !storey.outdoorsOnly) continue;
+    for (const npc of storey.npcs) {
+      if (npc.id !== id || !npc.group.visible) continue;
+      const doing = { asleep: npc.asleep, seated: inSeat(npc), seeking: npc.seeking, using: npc.using };
+      cards.publish({ id, seed: npc.nameSeed ?? 0, doing, needs: { ...npc.needs }, wants: bubbleNeed(npc.needs, npc.stranded ?? 0, doing) });
+      return;
+    }
+  }
+  cards.close();
+}
+
+/**
+ * Garden walkers (#913) stepped with their storey not drawn: one that came
+ * in off the lot parks where it is, just inside the door, hidden and still,
+ * until its storey is drawn again. True when any did.
+ */
+function parkComingIn(outside: readonly NpcState[], nav: NpcNav): boolean {
+  let parked = false;
+  for (const npc of outside) {
+    if (onTheLot(nav, npc.position.x, npc.position.z)) continue;
+    npc.group.visible = false;
+    parked = true;
+  }
+  return parked;
+}
+
+/** Hand the shown storeys' walkers to the player's resolve; a new array only when the set changed. */
+function publishBodies(handOff: NpcHandOff, storeys: ReadonlyMap<string, StoreyWalkers>): void {
+  const bodies: NpcBody[] = [];
+  for (const storey of storeys.values()) {
+    // A walker held back from appearing on the player (#585) isn't there yet.
+    // Garden walkers (#913): with their storey not drawn, those still out on the lot.
+    if (storey.shown || storey.outdoorsOnly) for (const npc of storey.npcs) if (npc.group.visible) bodies.push(npc.body);
+  }
+  const current = handOff.bodies;
+  if (current.length === bodies.length && bodies.every((body, index) => current[index] === body)) return;
+  handOff.bodies = bodies;
+}
+
+/**
+ * Bring each storey's walkers in line with the building (#580). A storey
+ * gets walkers the first time it is drawn; a nav change re-routes them, an
+ * elevation change lifts them with the floor, and a storey that is no longer
+ * drawn hides its walkers where they stand. Walkers of a deleted storey,
+ * or of one with no free floor left, are removed. True when anything changed.
+ */
+function syncNpcStoreys(
+  storeys: Map<string, StoreyWalkers>,
+  stage: NpcStage,
+  building: NpcBuilding,
+  shownFrom: number,
+  shownTo: number,
+  count: number,
+  player: PlayerBody | null = null,
+  open = true
+): boolean {
+  let changed = false;
+  const { floors } = building;
+  const present = new Set<string>();
+  floors.forEach((floor, index) => {
+    present.add(floor.id);
+    const shown = index >= shownFrom && index <= shownTo;
+    let storey = storeys.get(floor.id);
+    if (!storey) {
+      if (!shown) return;
+      storey = {
+        npcs: [], nav: null, signature: null, seats: EMPTY_SEATS, spots: NO_SPOTS, seatItems: null,
+        indoor: { seats: EMPTY_SEATS, spots: NO_SPOTS }, floorY: 0, index, shown: false, outdoorsOnly: false, outside: [],
+      };
+      storeys.set(floor.id, storey);
+    }
+    const floorY = floorElevation(floors, index);
+    if (storey.npcs.length > 0 && floorY !== storey.floorY) {
+      for (const npc of storey.npcs) {
+        npc.group.position.y += floorY - storey.floorY;
+        moveNpcBody(npc.body, npc.position.x, npc.position.z, floorY, npc.body.floorIndex);
+      }
+      changed = true;
+    }
+    storey.floorY = floorY;
+    if (storey.index !== index) {
+      storey.index = index;
+      for (const npc of storey.npcs) npc.body.floorIndex = index;
+    }
+
+    const keepOut = floorKeepOut(building, index);
+    const interiorWalls = floor.interiorWalls ?? EMPTY_WALLS;
+    // Rebuilt only when what it reads changes (not on a recolour or a lock,
+    // which still hand over new arrays).
+    // The ground storey's lot (#913) rebuilds with the site too.
+    const garden = index === 0 ? `|${gardenSignature(building)}` : '';
+    const signature = `${building.width}:${building.height}|${npcNavSignature({ items: floor.items, interiorWalls, keepOut })}${garden}`;
+    const navChanged = signature !== storey.signature;
+    if (navChanged) {
+      storey.signature = signature;
+      const outdoor = gardenNavInput(building, index);
+      storey.nav = buildNpcNav({ items: floor.items, interiorWalls, keepOut, roomWidth: building.width, roomDepth: building.height, outdoor });
+      // Garden walkers (#913): open or closed before anyone picks where to go.
+      if (storey.nav) storey.nav.outdoorOpen = open;
+      if (storey.nav && storey.nav.freeCount > 0 && storey.npcs.length > 0) {
+        rehomeNpcs(storey.npcs, storey.nav, floorY);
+        changed = true;
+      }
+    }
+    // Cheap to rebuild, and a rebuild disturbs nobody (a sitter whose seat
+    // moved stands up), so this keys on the items themselves, and on the nav:
+    // a chair pushed in at a desk is entered from wherever is free (#904).
+    if (floor.items !== storey.seatItems || navChanged) {
+      storey.seatItems = floor.items;
+      const nav = storey.nav;
+      const seats = findNpcSeats(floor.items, nav ? { isFree: (x, z) => isFreeAt(nav, x, z), blockers: nav.colliders } : undefined);
+      // Garden walkers (#913): the picnic table's benches.
+      if (nav?.outdoor) seats.push(...findGardenSeats(floor.items));
+      storey.seats = new Map(seats.map((seat) => [seat.key, seat]));
+      storey.spots = findNeedSpots(floor.items, seats);
+      // Garden walkers (#913): the bench to rest on, and what is left indoors for a closed garden.
+      if (nav?.outdoor) storey.spots = [...storey.spots, ...findGardenSpots(floor.items, seats)];
+      storey.indoor = nav ? indoorOnly(nav, storey.seats, storey.spots) : { seats: storey.seats, spots: storey.spots };
+      // #906: what each walker can reach changed with the floor.
+      // Garden walkers (#913): what they can use now, the garden open or closed.
+      if (nav) for (const npc of storey.npcs) refreshStranded(npc, nav, open ? storey.spots : storey.indoor.spots);
+    }
+
+    const nav = storey.nav;
+    if (nav) nav.outdoorOpen = open;
+    // Garden walkers (#913): the seats and spots they can use now.
+    const usable = open ? storey : storey.indoor;
+    const here = player && player.floorIndex === index ? player : null;
+    if (!nav || nav.freeCount === 0) {
+      // A floor with no free cell holds nobody; clearing it lets them in.
+      if (storey.npcs.length > 0) {
+        removeNpcs(stage.scene, storey.npcs);
+        storey.npcs = [];
+        changed = true;
+      }
+    } else if (shown && storey.npcs.length === 0) {
+      const npcs: NpcState[] = [];
+      // Seeded in order across the house, so no two walkers look or are named alike (#906).
+      for (let i = 0; i < count; i++) npcs.push(createNpc(stage.THREE, stage.scene, nav, floorY, index, stage.nextSeed++, stage.people, npcs, here, stage.bubbles, stage.contacts));
+      for (const npc of npcs) refreshStranded(npc, nav, usable.spots);
+      storey.npcs = npcs;
+      stepNpcs(npcs, 0, nav, floorY, Math.random, usable.seats, null, usable.spots);
+      changed = true;
+    }
+    storey.shown = shown;
+    // Garden walkers (#913): the outside is drawn whichever storey is, so
+    // the ground storey's walkers out on the lot stay; the rest park.
+    const outdoorsOnly = !shown && index === 0 && Boolean(nav?.outdoor);
+    const wasOutdoorsOnly = storey.outdoorsOnly;
+    storey.outdoorsOnly = outdoorsOnly;
+    for (const npc of storey.npcs) {
+      // A parked walker standing where the player is stays parked until it
+      // moves off (`revealHeld`), rather than appearing around the camera.
+      // Out on the lot with the storey not drawn: kept as it was (one parked
+      // at the door stays parked), and on the switch away, shown if outside.
+      const outdoors = outdoorsOnly && nav !== null && onTheLot(nav, npc.position.x, npc.position.z) && (npc.group.visible || !wasOutdoorsOnly);
+      const visible = outdoors || (shown && (npc.group.visible || !here || !onPlayer(npc, here)));
+      if (npc.group.visible === visible) continue;
+      npc.group.visible = visible;
+      changed = true;
+    }
+  });
+  for (const [id, storey] of storeys) {
+    if (present.has(id)) continue;
+    if (storey.npcs.length > 0) changed = true;
+    removeNpcs(stage.scene, storey.npcs);
+    storeys.delete(id);
+  }
+  return changed;
+}
+
+/**
+ * The household moving in (#1030): the ground storey's walkers are replaced
+ * by `arrival.count` people standing at the free spot nearest `arrival.at`,
+ * a little apart, each on its way somewhere in the house. False when the
+ * ground storey has no walkers' floor yet.
+ */
+function arriveHousehold(storeys: Map<string, StoreyWalkers>, stage: NpcStage, building: NpcBuilding, arrival: NpcArrival): boolean {
+  const ground = building.floors[0];
+  const storey = ground ? storeys.get(ground.id) : undefined;
+  const nav = storey?.nav;
+  if (!storey || !nav || nav.freeCount === 0) return false;
+  removeNpcs(stage.scene, storey.npcs);
+  const npcs: NpcState[] = [];
+  for (let i = 0; i < arrival.count; i++) {
+    const npc = createNpc(stage.THREE, stage.scene, nav, storey.floorY, storey.index, stage.nextSeed++, stage.people, npcs, null, stage.bubbles, stage.contacts);
+    // Side by side along the front, as a household comes up the path.
+    const offset = (i - (arrival.count - 1) / 2) * 0.6;
+    const cell = nearestFreeCell(nav, arrival.at.x + offset, arrival.at.z);
+    if (cell >= 0) {
+      npc.position.x = cellX(nav, cell);
+      npc.position.z = cellZ(nav, cell);
+      npc.group.position.set(npc.position.x, storey.floorY + npcGroundY(nav, npc.position.x, npc.position.z), npc.position.z);
+      // Facing into the house (+z from the front door).
+      npc.group.rotation.y = 0;
+      moveNpcBody(npc.body, npc.position.x, npc.position.z, storey.floorY, npc.body.floorIndex);
+      // #670: its disc and sun streak follow it to the front path.
+      groundContact(npc, nav, storey.floorY);
+    }
+    npc.group.visible = storey.shown || storey.outdoorsOnly;
+    npcs.push(npc);
+  }
+  for (const npc of npcs) planRoute(npc, nav, Math.random, npcs);
+  storey.npcs = npcs;
+  return true;
+}
+
+/**
+ * The move-in is over (#1030): the household leaves the ground storey, so
+ * the next sync spawns the usual walkers there. True when any were removed.
+ */
+function departHousehold(storeys: Map<string, StoreyWalkers>, stage: NpcStage, building: NpcBuilding): boolean {
+  const ground = building.floors[0];
+  const storey = ground ? storeys.get(ground.id) : undefined;
+  if (!storey || storey.npcs.length === 0) return false;
+  removeNpcs(stage.scene, storey.npcs);
+  storey.npcs = [];
+  return true;
+}
+
+/** Walker card ids (#906): unique per page, never reused. */
+let nextWalkerId = 1;
+
+function removeNpcs(scene: ThreeNS.Scene, npcs: readonly NpcState[]): void {
+  for (const npc of npcs) {
+    npc.anim?.mixer.stopAllAction();
+    detachFigureContact(npc.group);
+    scene.remove(npc.group);
+    disposeObject(npc.group);
+  }
+}
+
+function createNpc(
+  THREE: ThreeModule,
+  scene: ThreeNS.Scene,
+  nav: NpcNav,
+  floorY: number,
+  floorIndex: number,
+  index: number,
+  people: PeopleModel | null,
+  others: readonly NpcState[],
+  avoid: PlayerBody | null = null,
+  bubbles: NeedBubbleAtlas | null = null,
+  contacts: FigureContacts | null = null
+): NpcState {
+  const palette = [0xc62828, 0x2e7d32, 0x1565c0, 0xf9a825, 0x6a1b9a];
+  const hairPalette = [0x2b1d14, 0x5a3825, 0x1a1a1a, 0x8d6e4a, 0x3b2a20];
+  const skinPalette = [0xe0ac8a, 0xc68863, 0x8d5a3b, 0xf1c7a5, 0xa8714f];
+  const pick = (list: number[]) => list[index % list.length] ?? list[0]!;
+  // Slight height variety so a group of walkers doesn't look cloned.
+  const heightScale = 0.94 + ((index * 37) % 11) / 100;
+
+  let group: ThreeNS.Group;
+  let rig: HumanFigureRig | null = null;
+  let anim: NpcAnimation | null = null;
+
+  const clip = (name: string) => (people ? findClip(people, name) : null);
+  const walkClip = clip(PEOPLE_CLIPS.walk);
+  const idleClip = clip(PEOPLE_CLIPS.idle);
+  if (people && walkClip && idleClip) {
+    group = new THREE.Group();
+    const person = clonePerson(THREE, people, lookForSeed(index));
+    person.scale.setScalar((1.75 / people.height) * heightScale);
+    group.add(person);
+    const mixer = new THREE.AnimationMixer(person);
+    const action = (source: ThreeNS.AnimationClip | null, once = false) => {
+      if (!source) return null;
+      const next = mixer.clipAction(source);
+      if (once) {
+        next.setLoop(THREE.LoopOnce, 1);
+        next.clampWhenFinished = true;
+      }
+      return next;
+    };
+    const present = (list: Array<ThreeNS.AnimationAction | null>) =>
+      list.filter((entry): entry is ThreeNS.AnimationAction => entry !== null);
+    const walk = mixer.clipAction(walkClip);
+    const stand = present([action(idleClip), action(clip(PEOPLE_CLIPS.talk))]);
+    const interact = action(clip(PEOPLE_CLIPS.interact), true);
+    const pickUp = action(clip(PEOPLE_CLIPS.pickUp), true);
+    const activities = present([action(clip(PEOPLE_CLIPS.dance)), interact, pickUp]);
+    const down = action(clip(PEOPLE_CLIPS.sitDown), true);
+    const up = action(clip(PEOPLE_CLIPS.standUp), true);
+    const sitIdle = present([action(clip(PEOPLE_CLIPS.sitIdle)), action(clip(PEOPLE_CLIPS.sitTalk))]);
+    const sit = down && up && sitIdle.length > 0 ? { down, up, idle: sitIdle } : null;
+    walk.play();
+    // Desynchronise the walkers so their steps don't land in unison.
+    walk.time = Math.random() * walkClip.duration;
+    anim = { mixer, walk, stand, activities, interact, pickUp, sit, current: walk };
+  } else {
+    const figure = buildHumanFigure(THREE, {
+      top: new THREE.MeshStandardMaterial({ color: pick(palette), roughness: 0.8 }),
+      skin: new THREE.MeshStandardMaterial({ color: skinPalette[(index * 2) % skinPalette.length] ?? 0xe0ac8a, roughness: 0.65 }),
+      bottom: new THREE.MeshStandardMaterial({ color: 0x37474f, roughness: 0.85 }),
+      shoes: new THREE.MeshStandardMaterial({ color: 0x1c1c1c, roughness: 0.6 }),
+      hair: new THREE.MeshStandardMaterial({ color: pick(hairPalette), roughness: 0.9 }),
+    });
+    group = figure.group;
+    rig = figure.rig;
+    group.scale.setScalar(heightScale);
+  }
+  group.userData.type = NPC_TAG;
+  // #670: a walker casts no shadow (its steps would recompute the static
+  // shadow map); a soft disc under its feet grounds it instead.
+  group.traverse((node) => {
+    node.castShadow = false;
+  });
+  // #906: what a tap finds, and the thought bubble over the head.
+  const id = nextWalkerId++;
+  group.userData.walkerId = id;
+  const bubble = bubbles ? buildNeedBubble(THREE, bubbles) : null;
+  if (bubble) group.add(bubble.sprite);
+
+  // Spawn in free space (never inside the sofa or the stair flight), and
+  // not on the player (#585) when there is room elsewhere.
+  let spawn = randomFreeCell(nav, Math.random);
+  for (let i = 0; avoid && i < SPAWN_TRIES && Math.hypot(cellX(nav, spawn) - avoid.x, cellZ(nav, spawn) - avoid.z) < SPAWN_CLEARANCE; i++) {
+    spawn = randomFreeCell(nav, Math.random);
+  }
+  const position = { x: cellX(nav, spawn), z: cellZ(nav, spawn) };
+  group.position.set(position.x, floorY, position.z);
+  group.rotation.y = Math.random() * Math.PI * 2;
+  contacts?.attach(group);
+  scene.add(group);
+
+  const speed = 0.6 + Math.random() * 0.5;
+  if (anim) anim.walk.timeScale = speed / WALK_CLIP_SPEED;
+
+  const npc: NpcState = {
+    group,
+    position,
+    speed,
+    scale: heightScale,
+    mode: 'walk',
+    phase: Math.random() * Math.PI * 2,
+    pause: 0,
+    repaintSettle: 0,
+    seat: null,
+    target: { x: 0, z: 0 },
+    lift: 0,
+    rig,
+    anim,
+    path: new Float32Array(MAX_PATH_POINTS * 2),
+    pathLength: 0,
+    pathIndex: 0,
+    destination: -1,
+    goal: { x: 0, z: 0 },
+    arrivalHeading: Number.NaN,
+    standHeading: Number.NaN,
+    stuck: 0,
+    body: createNpcBody(position.x, position.z, floorY, floorIndex),
+    needs: randomNeeds(Math.random),
+    seeking: null,
+    using: null,
+    asleep: false,
+    id,
+    nameSeed: index,
+    ...(bubble ? { bubble } : {}),
+  };
+  planRoute(npc, nav, Math.random, others);
+  return npc;
+}
+
+/**
+ * Give a walker a new destination it can reach and the route there. Leaves
+ * it with an empty route when its patch of floor has nowhere else to go.
+ */
+export function planRoute(
+  npc: NpcState,
+  nav: NpcNav,
+  random: () => number,
+  others: readonly NpcState[] = [],
+  player: PlayerBody | null = null
+): void {
+  npc.pathLength = 0;
+  npc.pathIndex = 0;
+  npc.destination = -1;
+  npc.stuck = 0;
+  npc.arrivalHeading = Number.NaN;
+  npc.seeking = null;
+  const from = standingCell(npc, nav);
+  if (from < 0) return;
+  const destination = pickDestination(
+    nav,
+    from,
+    random,
+    (x, z) =>
+      others.some((other) => other !== npc && claims(other, x, z)) ||
+      (player !== null && Math.hypot(player.x - x, player.z - z) < PERSONAL_SPACE)
+  );
+  if (destination < 0) return;
+  routeTo(npc, nav, from, destination);
+  if (npc.pathLength === 0) return;
+  npc.destination = destination;
+  npc.goal.x = cellX(nav, destination);
+  npc.goal.z = cellZ(nav, destination);
+  npc.arrivalHeading = nav.heading[destination] ?? Number.NaN;
+}
+
+/**
+ * At the end of its route but short of its destination (the route was
+ * longer than the path buffer): route on from here. False when it is there,
+ * or the rest can't be routed.
+ */
+function continueRoute(npc: NpcState, nav: NpcNav): boolean {
+  if (npc.destination < 0) return false;
+  if (Math.hypot(npc.goal.x - npc.position.x, npc.goal.z - npc.position.z) < WAYPOINT_REACHED) return false;
+  const from = standingCell(npc, nav);
+  if (from < 0) return false;
+  routeTo(npc, nav, from, npc.destination);
+  return npc.pathLength > 0;
+}
+
+/** The free cell a walker routes from: its own, or the nearest when a face pushed it just off the free cells. */
+function standingCell(npc: NpcState, nav: NpcNav): number {
+  const under = cellAt(nav, npc.position.x, npc.position.z);
+  return nav.walkable[under] === 1 ? under : nearestFreeCell(nav, npc.position.x, npc.position.z);
+}
+
+/** Fill the walker's route from `from` (its standing cell) to `destination`. */
+function routeTo(npc: NpcState, nav: NpcNav, from: number, destination: number): void {
+  // Off its own cell, route from the free cell's centre; the first waypoint is in reach.
+  const own = from === cellAt(nav, npc.position.x, npc.position.z);
+  npc.pathIndex = 0;
+  npc.pathLength = findNpcPath(
+    nav,
+    own ? npc.position.x : cellX(nav, from),
+    own ? npc.position.z : cellZ(nav, from),
+    destination,
+    npc.path
+  );
+}
+
+/** Whether a walker stands at, or is heading for, a spot within arm's reach of (x, z). */
+function claims(npc: NpcState, x: number, z: number): boolean {
+  const atX = npc.destination >= 0 ? npc.goal.x : npc.position.x;
+  const atZ = npc.destination >= 0 ? npc.goal.z : npc.position.z;
+  return Math.hypot(atX - x, atZ - z) < PERSONAL_SPACE;
+}
+
+/**
+ * The floor changed under the walkers: step any that now stand in
+ * something into the nearest free space, and re-route every one, since its
+ * route may run through the new sofa.
+ */
+export function rehomeNpcs(npcs: readonly NpcState[], nav: NpcNav, floorY: number, random: () => number = Math.random): void {
+  for (const npc of npcs) {
+    // Garden walkers (#913): one cut off outside (a fence across the way
+    // in, the lot gone), sitting or not, is brought in, not walked through a wall.
+    if (cutOffOutside(nav, npc.position.x, npc.position.z) && bringIndoors(npc, nav, floorY)) {
+      planRoute(npc, nav, random, npcs);
+      continue;
+    }
+    // Stepping into, sitting in or stepping out of a seat: it stands inside
+    // the seat's footprint on purpose. A seat that moved stands its sitter
+    // up (stepNpcs), and the walker carries on from wherever that leaves it.
+    if (inSeat(npc)) continue;
+    // Heading for a seat: the route may run through the new furniture, so
+    // it gives the seat up and heads somewhere afresh.
+    npc.seat = null;
+    if (!isFreeAt(nav, npc.position.x, npc.position.z)) {
+      const cell = nearestFreeCell(nav, npc.position.x, npc.position.z);
+      if (cell >= 0) {
+        npc.position.x = cellX(nav, cell);
+        npc.position.z = cellZ(nav, cell);
+        // Garden walkers (#913): onto the ground under the new spot.
+        npc.group.position.set(npc.position.x, floorY + npcGroundY(nav, npc.position.x, npc.position.z), npc.position.z);
+        // Where the player bumps into it, even with no step to come (reduced motion).
+        moveNpcBody(npc.body, npc.position.x, npc.position.z, floorY, npc.body.floorIndex);
+      }
+    }
+    planRoute(npc, nav, random, npcs);
+  }
+}
+
+/**
+ * Garden walkers (#913): put a walker cut off outside on the nearest free
+ * floor indoors, on its feet, with nothing in hand. False when the floor
+ * has none.
+ */
+function bringIndoors(npc: NpcState, nav: NpcNav, floorY: number): boolean {
+  const cell = nearestIndoorCell(nav, npc.position.x, npc.position.z);
+  if (cell < 0) return false;
+  npc.seat = null;
+  npc.seeking = null;
+  npc.using = null;
+  npc.asleep = false;
+  npc.lift = 0;
+  npc.mode = 'pause';
+  npc.pause = 0;
+  npc.stuck = 0;
+  npc.position.x = cellX(nav, cell);
+  npc.position.z = cellZ(nav, cell);
+  npc.group.position.set(npc.position.x, floorY, npc.position.z);
+  moveNpcBody(npc.body, npc.position.x, npc.position.z, floorY, npc.body.floorIndex);
+  standStill(npc, floorY, npc.anim?.stand[0]);
+  return true;
+}
+
+/** True from stepping into a seat until stepping back out of it. */
+function inSeat(npc: NpcState): boolean {
+  return npc.mode !== 'walk' && npc.mode !== 'pause' && npc.mode !== 'blocked';
+}
+
+/** The item type of the standing spot for `need` nearest (x, z): what a walker that arrived there is using. */
+function nearestSpotType(spots: readonly NeedSpot[], need: NeedKind, x: number, z: number): string | null {
+  let best: NeedSpot | null = null;
+  let bestGap = Number.POSITIVE_INFINITY;
+  for (const spot of spots) {
+    if (spot.need !== need || spot.seatKey !== null) continue;
+    const gap = Math.hypot(spot.x - x, spot.z - z);
+    if (gap < bestGap) {
+      best = spot;
+      bestGap = gap;
+    }
+  }
+  return best?.itemType ?? null;
+}
+
+/**
+ * Head for a free seat the walker can reach: true when it has one and a
+ * route to its approach point. One seat per person; a seat whose approach
+ * isn't free floor (a chair tucked under the table) is skipped.
+ */
+export function planSeat(
+  npc: NpcState,
+  nav: NpcNav,
+  seats: NpcSeats,
+  random: () => number,
+  others: readonly NpcState[] = [],
+  player: PlayerBody | null = null
+): boolean {
+  const from = standingCell(npc, nav);
+  if (from < 0) return false;
+  const region = nav.region[from];
+  // Reservoir pick: a uniformly random eligible seat, without building a list.
+  let chosen: NpcSeat | null = null;
+  let eligible = 0;
+  for (const seat of seats.values()) {
+    // A chair tucked in at a table is only pulled out for a meal (#904).
+    if (seat.mealOnly || !isFreeAt(nav, seat.approachX, seat.approachZ)) continue;
+    const cell = cellAt(nav, seat.approachX, seat.approachZ);
+    if (nav.region[cell] !== region) continue;
+    if (others.some((other) => other !== npc && other.seat?.key === seat.key) || seatFull(npc, seat, others)) continue;
+    // Nor where the player sits (#585).
+    if (player && seatTakenByPlayer(player, player.floorIndex, seat.x, seat.z, bedOf(seat))) continue;
+    eligible += 1;
+    if (random() * eligible < 1) chosen = seat;
+  }
+  return chosen !== null && headForSeat(npc, nav, from, chosen);
+}
+
+/** Whether the item a seat is on already has as many people as it takes: a bed sleeps one, a double two (#907). */
+function seatFull(npc: NpcState, seat: NpcSeat, others: readonly NpcState[]): boolean {
+  let taken = 0;
+  for (const other of others) if (other !== npc && other.seat?.itemId === seat.itemId) taken += 1;
+  return taken >= seat.places;
+}
+
+/** Route from `from` to a seat's approach point and claim the seat; false when there is no way. */
+function headForSeat(npc: NpcState, nav: NpcNav, from: number, seat: NpcSeat): boolean {
+  const cell = cellAt(nav, seat.approachX, seat.approachZ);
+  routeTo(npc, nav, from, cell);
+  if (npc.pathLength === 0) return false;
+  npc.stuck = 0;
+  npc.seat = seat;
+  npc.seeking = null;
+  npc.destination = cell;
+  npc.goal.x = cellX(nav, cell);
+  npc.goal.z = cellZ(nav, cell);
+  npc.arrivalHeading = Number.NaN;
+  return true;
+}
+
+/**
+ * Head for something that meets the walker's most pressing need (#617):
+ * the fridge or the stove, the bed or the sofa, a seat facing the TV or the
+ * bookshelf, picked by `pickNeedSpot` among the spots it can reach that
+ * nobody (walker or player) holds. `skip` is the need being met right now.
+ * True when it set off; false leaves it to wander.
+ */
+export function planNeed(
+  npc: NpcState,
+  nav: NpcNav,
+  seats: NpcSeats,
+  spots: readonly NeedSpot[],
+  random: () => number,
+  others: readonly NpcState[] = [],
+  player: PlayerBody | null = null,
+  skip: NeedKind | null = null,
+  bias: NeedBias = NO_BIAS
+): boolean {
+  if (spots.length === 0) return false;
+  const from = standingCell(npc, nav);
+  if (from < 0) return false;
+  const region = nav.region[from];
+  const reachable = (x: number, z: number): boolean => isFreeAt(nav, x, z) && nav.region[cellAt(nav, x, z)] === region;
+  const usable = (spot: NeedSpot): boolean => {
+    if (!reachable(spot.x, spot.z)) return false;
+    if (spot.seatKey === null) {
+      if (others.some((other) => other !== npc && claims(other, spot.x, spot.z))) return false;
+      return player === null || Math.hypot(player.x - spot.x, player.z - spot.z) >= PERSONAL_SPACE;
+    }
+    return seatFree(npc, seats.get(spot.seatKey), others, player);
+  };
+  const spot = pickNeedSpot(npc.needs, spots, npc.position.x, npc.position.z, usable, random, skip, bias);
+  if (!spot) return false;
+  if (spot.seatKey !== null) {
+    if (!headForSeat(npc, nav, from, seats.get(spot.seatKey)!)) return false;
+  } else {
+    const cell = cellAt(nav, spot.x, spot.z);
+    routeTo(npc, nav, from, cell);
+    if (npc.pathLength === 0) return false;
+    npc.stuck = 0;
+    npc.seat = null;
+    npc.destination = cell;
+    npc.goal.x = cellX(nav, cell);
+    npc.goal.z = cellZ(nav, cell);
+    npc.arrivalHeading = spot.heading;
+  }
+  npc.seeking = spot.need;
+  return true;
+}
+
+/** Whether a walker can take `seat`: only the rigged figure sits, one sitter per seat (#585). */
+function seatFree(npc: NpcState, seat: NpcSeat | undefined, others: readonly NpcState[], player: PlayerBody | null): seat is NpcSeat {
+  if (!seat || !npc.anim?.sit) return false;
+  if (others.some((other) => other !== npc && other.seat?.key === seat.key) || seatFull(npc, seat, others)) return false;
+  return !(player && seatTakenByPlayer(player, player.floorIndex, seat.x, seat.z, bedOf(seat)));
+}
+
+/**
+ * The dining-table chain (#904): a walker that fetched something from the
+ * fridge or the stove takes it to a free chair at a table it can reach and
+ * eats there, always at mealtimes and now and then between them
+ * (`sitsToEat`). True when it set off for the chair.
+ */
+export function planMeal(
+  npc: NpcState,
+  nav: NpcNav,
+  seats: NpcSeats,
+  spots: readonly NeedSpot[],
+  random: () => number,
+  others: readonly NpcState[] = [],
+  player: PlayerBody | null = null,
+  hour = Number.NaN
+): boolean {
+  if (!npc.anim?.sit || !spots.some((spot) => spot.meal) || !sitsToEat(hour, random)) return false;
+  const from = standingCell(npc, nav);
+  if (from < 0) return false;
+  const region = nav.region[from];
+  const usable = (spot: NeedSpot): boolean =>
+    isFreeAt(nav, spot.x, spot.z) && nav.region[cellAt(nav, spot.x, spot.z)] === region && seatFree(npc, seats.get(spot.seatKey ?? ''), others, player);
+  const spot = pickMealSpot(spots, npc.position.x, npc.position.z, usable, random);
+  if (!spot || !headForSeat(npc, nav, from, seats.get(spot.seatKey!)!)) return false;
+  npc.seeking = 'hunger';
+  return true;
+}
+
+function crossFadeTo(anim: NpcAnimation, next: ThreeNS.AnimationAction): void {
+  if (anim.current === next) return;
+  next.reset().play();
+  anim.current.crossFadeTo(next, FADE_SECONDS, false);
+  anim.current = next;
+}
+
+/** Turn a walker toward a heading at `TURN_RATE`; true when it turned. */
+function turnToward(group: ThreeNS.Group, heading: number, delta: number): boolean {
+  const current = group.rotation.y;
+  const diff = Math.atan2(Math.sin(heading - current), Math.cos(heading - current));
+  if (Math.abs(diff) < 1e-3) return false;
+  const maxTurn = TURN_RATE * delta;
+  group.rotation.y = current + Math.max(-maxTurn, Math.min(maxTurn, diff));
+  return true;
+}
+
+/** How far round the feet the ground is sampled for its slope (#670). */
+const CONTACT_SLOPE_REACH = 0.25;
+
+/**
+ * How big a walker's ground patches stay where it stands (#670): whole
+ * indoors and on level ground, smaller on the lot's slope or by a porch step.
+ */
+function contactSlopeScale(nav: NpcNav, x: number, z: number, groundY: number): number {
+  if (!nav.outdoor) return 1;
+  const r = CONTACT_SLOPE_REACH;
+  const rise = Math.max(
+    Math.abs(npcGroundY(nav, x + r, z) - groundY),
+    Math.abs(npcGroundY(nav, x - r, z) - groundY),
+    Math.abs(npcGroundY(nav, x, z + r) - groundY),
+    Math.abs(npcGroundY(nav, x, z - r) - groundY)
+  );
+  return figureSlopeScale(rise / r);
+}
+
+/**
+ * How far a walker's sun streak may run (#670): nowhere indoors or on a
+ * storey with no lot (upstairs, where the roof and walls shade the floor and
+ * a streak past the slab's edge would hang in the air); outdoors, up to the
+ * house's footprint along the streak, so it never climbs a wall.
+ */
+export function streakReach(nav: NpcNav, x: number, z: number, sun: FigureSun): number {
+  const lot = nav.outdoor;
+  if (!lot || sun.strength <= 0 || sun.length <= 0 || lot.indoors(x, z)) return 0;
+  const dx = Math.sin(sun.yaw);
+  const dz = Math.cos(sun.yaw);
+  for (let t = STREAK_REACH_STEP; t < sun.length; t += STREAK_REACH_STEP) {
+    if (lot.indoors(x + dx * t, z + dz * t)) return t - STREAK_REACH_STEP;
+  }
+  return sun.length;
+}
+
+/** The step the streak's reach is walked out in, in metres. */
+const STREAK_REACH_STEP = 0.1;
+/** A walker's slope and streak reach are worked out again only past this move (or a new sun). */
+const CONTACT_CELL = 0.15;
+
+/** What a walker's ground patches were last worked out from (#670). */
+interface ContactMemo {
+  nav: NpcNav;
+  cx: number;
+  cz: number;
+  sun: FigureSun;
+  slope: number;
+  reach: number;
+}
+const contactMemos = new WeakMap<NpcState, ContactMemo>();
+
+/**
+ * A walker's ground patches where it stands now (#670). The slope samples
+ * and the streak's reach are worked out only when it reaches a new
+ * CONTACT_CELL, the sun moves or the floor is re-planned.
+ */
+function groundContact(npc: NpcState, nav: NpcNav, storeyY: number): void {
+  const { x, z } = npc.position;
+  const groundY = npcGroundY(nav, x, z);
+  const sun = figureSunOf(npc.group);
+  const cx = Math.floor(x / CONTACT_CELL);
+  const cz = Math.floor(z / CONTACT_CELL);
+  let memo = contactMemos.get(npc);
+  if (!memo || memo.nav !== nav || memo.cx !== cx || memo.cz !== cz || memo.sun !== sun) {
+    memo = { nav, cx, cz, sun, slope: contactSlopeScale(nav, x, z, groundY), reach: streakReach(nav, x, z, sun) };
+    contactMemos.set(npc, memo);
+  }
+  groundFigureContact(npc.group, storeyY + groundY, memo.slope, memo.reach);
+}
+
+/** The clear noon sun's intensity: a streak's full strength. */
+const NOON_SUN = computeSkyProfile(12).sun.intensity;
+
+/**
+ * The walkers' sun streak (#670) for the hour and weather, from the same sky
+ * profile that places the sun light: as dark as that light is strong against
+ * a clear noon, so it pales with a low sun and under cloud as placed people's
+ * real shadows do, and gone over twilight. No clock: none.
+ */
+export function walkerSun(hour: number, weather: Weather): FigureSun {
+  if (!Number.isFinite(hour)) return NO_FIGURE_SUN;
+  const time = ((hour % 24) + 24) % 24;
+  const sky = computeSkyProfile(time, weather);
+  return figureSun(sky.sun.position, ((1 - sky.twilight) * sky.sun.intensity) / NOON_SUN);
+}
+
+const stepScratch: WalkerPosition = { x: 0, z: 0 };
+const targetScratch: WalkerPosition = { x: 0, z: 0 };
+
+/**
+ * Advances every NPC one frame and reports the biggest change: a walker that
+ * moved (NPC_MOVED_REPAINT) or a rigged one idling needs a repaint, and procedural
+ * walkers standing still need nothing.
+ * Allocation-free: routes are planned into each walker's own buffer.
+ */
+export function stepNpcs(
+  npcs: readonly NpcState[],
+  delta: number,
+  nav: NpcNav,
+  storeyY: number,
+  random: () => number = Math.random,
+  seats: NpcSeats = EMPTY_SEATS,
+  player: PlayerBody | null = null,
+  spots: readonly NeedSpot[] = NO_SPOTS,
+  hour = Number.NaN
+): NpcChange {
+  let change: NpcChange = NPC_STILL;
+  for (const npc of npcs) {
+    // Garden walkers (#913): out on the lot the feet are on its ground (the slope, the porch steps).
+    const floorY = storeyY + npcGroundY(nav, npc.position.x, npc.position.z);
+    // Needs run down all the time and are met while using something (#617).
+    decayNeeds(npc.needs, delta);
+    if (npc.using && (npc.mode === 'pause' || npc.mode === 'seated')) refillNeed(npc.needs, npc.using, delta);
+    // A rigged figure breathes and shifts its weight even while standing, so
+    // it needs frames whenever it exists; the procedural one only when moving.
+    if (npc.anim) {
+      npc.anim.mixer.update(delta);
+      if (change === NPC_STILL) change = NPC_REPAINT;
+    }
+    dropVanishedSeat(npc, seats, floorY, nav);
+
+    switch (npc.mode) {
+      case 'pause':
+      case 'blocked':
+      case 'seated': {
+        npc.pause -= delta;
+        if (npc.repaintSettle > 0) {
+          npc.repaintSettle -= delta;
+          change = NPC_MOVED_REPAINT;
+        }
+        // Turn to look at whatever it stopped by.
+        if (npc.mode === 'pause' && !Number.isNaN(npc.standHeading) && turnToward(npc.group, npc.standHeading, delta)) {
+          change = NPC_MOVED_REPAINT;
+        }
+        // Asleep (#907): up at morning, or when the player comes for the bed or the sofa.
+        if (npc.asleep && npc.pause > 0 && (!isSleepHour(hour) || playerWantsSeat(npc, player))) npc.pause = 0;
+        if (npc.pause > 0) break;
+        // A use that ran its course meets the need (#617).
+        if (npc.using) refillNeed(npc.needs, npc.using, Number.POSITIVE_INFINITY);
+        if (npc.mode === 'seated') standUp(npc);
+        else {
+          if (npc.mode === 'blocked' && wayAheadBlocked(npc, npcs, player)) {
+            // Still in the way: head somewhere else, preferably not straight
+            // back at whatever stopped it.
+            npc.seat = null;
+            planRoute(npc, nav, random, npcs, player);
+            for (let retry = 0; retry < UNBLOCK_TRIES && wayAheadBlocked(npc, npcs, player); retry++) {
+              planRoute(npc, nav, random, npcs, player);
+            }
+          }
+          startWalking(npc);
+        }
+        change = NPC_MOVED_REPAINT;
+        break;
+      }
+      case 'sitDown':
+      case 'standUp': {
+        npc.pause -= delta;
+        const seat = npc.seat;
+        const goal = seat ? sitLift(npc, seat) : 0;
+        const sit = npc.anim?.sit;
+        const total = sit ? (npc.mode === 'sitDown' ? sit.down : sit.up).getClip().duration : 0;
+        const progress = total > 0 ? clamp(1 - npc.pause / total, 0, 1) : 1;
+        npc.lift = npc.mode === 'sitDown' ? goal * progress : goal * (1 - progress);
+        npc.group.position.y = floorY + npc.lift;
+        change = NPC_MOVED_REPAINT;
+        if (npc.pause > 0) break;
+        if (npc.mode === 'sitDown' && npc.anim && sit) {
+          npc.mode = 'seated';
+          // In the seat for a need: resting, or watching TV (#617).
+          npc.using = npc.seeking;
+          npc.seeking = null;
+          // At night a rest in a bed or on the sofa is a sleep (#907).
+          npc.asleep = npc.using === 'energy' && isSleepHour(hour);
+          const sitFor = npc.asleep ? SLEEP_SECONDS : npc.using ? SEATED_USE_SECONDS : SEATED_SECONDS;
+          npc.pause = between(random, sitFor[0], sitFor[1]);
+          crossFadeTo(npc.anim, randomOf(sit.idle, random));
+          npc.repaintSettle = FADE_SECONDS;
+        } else {
+          leaveSeat(npc, floorY, nav);
+        }
+        break;
+      }
+      case 'turn': {
+        const seat = npc.seat;
+        change = NPC_MOVED_REPAINT;
+        if (!seat) {
+          npc.mode = 'pause';
+          npc.pause = 0;
+          break;
+        }
+        if (turnToward(npc.group, seat.rotation, delta)) break;
+        npc.group.rotation.y = seat.rotation;
+        if (npc.anim?.sit) {
+          npc.mode = 'sitDown';
+          npc.pause = npc.anim.sit.down.getClip().duration;
+          crossFadeTo(npc.anim, npc.anim.sit.down);
+        } else {
+          leaveSeat(npc, floorY, nav);
+        }
+        break;
+      }
+      case 'settle':
+      case 'leaveSeat': {
+        // The last stretch into a seat and back out crosses its footprint, so
+        // it is walked straight, not routed. The spot matters: stopping short
+        // leaves the feet off the mark, or the walker still inside the chair.
+        const dx = npc.target.x - npc.position.x;
+        const dz = npc.target.z - npc.position.z;
+        const distance = Math.hypot(dx, dz);
+        if (distance < SEAT_SPOT_REACHED) {
+          change = NPC_MOVED_REPAINT;
+          if (npc.mode === 'settle' && npc.seat) {
+            npc.stuck = 0;
+            npc.mode = 'turn';
+            standStill(npc, floorY, npc.anim?.stand[0]);
+          } else {
+            // Up from a seat: walk somewhere before sitting again.
+            npc.seat = null;
+            arriveAtStop(npc, nav, floorY, random, npcs, null, player, spots, hour);
+          }
+          break;
+        }
+        const stride = Math.min(distance, npc.speed * delta);
+        // The player stands in the way (#585): stand and wait; a player who
+        // stays gets walked round, out to free floor clear of it.
+        if (player && bumpsPlayer(npc, player, npc.position.x + (dx / distance) * stride, npc.position.z + (dz / distance) * stride)) {
+          if (npc.stuck === 0) standStill(npc, floorY, npc.anim?.stand[0]);
+          // Repaints through the fade into standing, then rests.
+          if (npc.stuck < FADE_SECONDS) change = NPC_MOVED_REPAINT;
+          npc.stuck += delta;
+          if (npc.stuck > STUCK_SECONDS) stepAroundPlayer(npc, nav, player);
+          break;
+        }
+        if (npc.stuck > 0) {
+          npc.stuck = 0;
+          if (npc.anim) crossFadeTo(npc.anim, npc.anim.walk);
+        }
+        change = NPC_MOVED_REPAINT;
+        npc.position.x += (dx / distance) * stride;
+        npc.position.z += (dz / distance) * stride;
+        turnToward(npc.group, Math.atan2(dx, dz), delta);
+        npc.group.position.x = npc.position.x;
+        npc.group.position.z = npc.position.z;
+        // Garden walkers (#913): onto the ground under the new spot.
+        if (nav.outdoor) npc.group.position.y = storeyY + npcGroundY(nav, npc.position.x, npc.position.z);
+        break;
+      }
+      case 'walk': {
+        // The player sat down in the seat it was heading for (#585): pick again.
+        if (npc.seat && player && seatTakenByPlayer(player, player.floorIndex, npc.seat.x, npc.seat.z, bedOf(npc.seat))) {
+          npc.seat = null;
+          npc.seeking = null;
+          npc.pathLength = 0;
+          npc.pathIndex = 0;
+          npc.destination = -1;
+        }
+        while (npc.pathIndex < npc.pathLength) {
+          const wx = npc.path[npc.pathIndex * 2]!;
+          const wz = npc.path[npc.pathIndex * 2 + 1]!;
+          if (Math.hypot(wx - npc.position.x, wz - npc.position.z) >= WAYPOINT_REACHED) break;
+          npc.pathIndex += 1;
+        }
+
+        if (npc.pathIndex >= npc.pathLength && !continueRoute(npc, nav)) {
+          if (npc.seat) {
+            // At the seat's approach point: shuffle in to where the feet go.
+            npc.mode = 'settle';
+            npc.stuck = 0;
+            sitFeet(npc, npc.seat, npc.target);
+          } else arriveAtStop(npc, nav, floorY, random, npcs, seats, player, spots, hour);
+          change = NPC_MOVED_REPAINT;
+          break;
+        }
+
+        if (wayAheadBlocked(npc, npcs, player)) {
+          // Someone is in the way: stop, wait, try again.
+          npc.mode = 'blocked';
+          npc.pause = between(random, BLOCKED_SECONDS[0], BLOCKED_SECONDS[1]);
+          npc.stuck = 0;
+          standStill(npc, floorY, npc.anim?.stand[0]);
+          change = NPC_MOVED_REPAINT;
+          break;
+        }
+
+        change = NPC_MOVED_REPAINT;
+
+        const wx = npc.path[npc.pathIndex * 2]!;
+        const wz = npc.path[npc.pathIndex * 2 + 1]!;
+        const dx = wx - npc.position.x;
+        const dz = wz - npc.position.z;
+        const distance = Math.hypot(dx, dz);
+        const stride = Math.min(npc.speed * delta, distance);
+        targetScratch.x = npc.position.x + (dx / distance) * stride;
+        targetScratch.z = npc.position.z + (dz / distance) * stride;
+        // The route keeps clear of everything; the resolver is the guarantee
+        // (a corner brushed between grid cells slides instead of clipping).
+        resolveWalkerStep(nav.colliders, npc.position, targetScratch, NPC_RADIUS, stepScratch, nav.collisionOptions);
+        // Garden walkers (#913): the walker box, the lot's rectangle on a garden nav.
+        let nx = Math.max(nav.minX, Math.min(nav.maxX, stepScratch.x));
+        let nz = Math.max(nav.minZ, Math.min(nav.maxZ, stepScratch.z));
+        // Never into the player, who stepped in from the side or behind (#585):
+        // it stays put, and a player who stays gets walked round (STUCK_SECONDS).
+        if (player && bumpsPlayer(npc, player, nx, nz)) {
+          nx = npc.position.x;
+          nz = npc.position.z;
+        }
+        const moved = Math.hypot(nx - npc.position.x, nz - npc.position.z);
+        npc.position.x = nx;
+        npc.position.z = nz;
+        npc.stuck = moved < stride * STUCK_PROGRESS ? npc.stuck + delta : 0;
+        if (npc.stuck > STUCK_SECONDS) {
+          npc.seat = null;
+          planRoute(npc, nav, random, npcs, player);
+        }
+
+        turnToward(npc.group, Math.atan2(dx, dz), delta);
+        npc.group.position.x = npc.position.x;
+        npc.group.position.z = npc.position.z;
+        // Garden walkers (#913): onto the ground under the new spot.
+        if (nav.outdoor && !npc.rig) npc.group.position.y = storeyY + npcGroundY(nav, nx, nz);
+
+        if (npc.rig) {
+          // Swing limbs about hips/shoulders; a small bob at each footfall.
+          npc.phase += delta * npc.speed * 7;
+          poseWalk(npc.rig, npc.phase);
+          npc.group.position.y = floorY + Math.abs(Math.cos(npc.phase)) * 0.025;
+        }
+        break;
+      }
+      default: {
+        const unreachable: never = npc.mode;
+        throw new Error(`Unknown walker mode ${String(unreachable)}`);
+      }
+    }
+
+    // Where the player's resolve and seat lookup find it (#585).
+    moveNpcBody(npc.body, npc.position.x, npc.position.z, floorY, npc.body.floorIndex);
+    const sitting = inSeat(npc) ? npc.seat : null;
+    npc.body.seatX = sitting ? sitting.x : Number.NaN;
+    npc.body.seatZ = sitting ? sitting.z : Number.NaN;
+    npc.body.bedId = sitting ? bedOf(sitting) : null;
+    // #670: the disc under the feet stays on the ground through a seat's lift
+    // and the stride's bob, shrinks on a slope or a step, and the sun streak
+    // keeps outdoors.
+    groundContact(npc, nav, storeyY);
+    // #906: a bubble over a walker whose most pressing need nothing it can reach meets.
+    if (refreshBubble(npc) && change === NPC_STILL) change = NPC_REPAINT;
+  }
+  return change;
+}
+
+/**
+ * Arrived at a stop: face whatever it came to see while it stands for a
+ * moment (now and then dancing or reaching for something instead), and
+ * plan where it goes next: what meets its most pressing need (#617), or
+ * else sometimes one of `seats` (null: not a seat). At something that meets
+ * a need it uses it instead: reaches into the fridge, takes a book, watches
+ * the TV. It sets off after the pause. The hour (#907) tilts the pick: to
+ * bed at night, to the kitchen at mealtimes.
+ */
+function arriveAtStop(
+  npc: NpcState,
+  nav: NpcNav,
+  floorY: number,
+  random: () => number,
+  npcs: readonly NpcState[],
+  seats: NpcSeats | null,
+  player: PlayerBody | null,
+  spots: readonly NeedSpot[],
+  hour: number
+): void {
+  npc.standHeading = npc.arrivalHeading;
+  refreshStranded(npc, nav, spots);
+  // Arrived where it set out for (not dropped short of a seat it lost).
+  npc.using = npc.destination >= 0 ? npc.seeking : null;
+  npc.seeking = null;
+  const using = npc.using;
+  // Food from the fridge is eaten at the table when a chair there is free (#904).
+  const toMeal = using === 'hunger' && seats !== null && planMeal(npc, nav, seats, spots, random, npcs, player, hour);
+  const toNeed = !toMeal && planNeed(npc, nav, seats ?? EMPTY_SEATS, spots, random, npcs, player, using, needBias(hour));
+  const toSeat =
+    !toMeal &&
+    !toNeed &&
+    Boolean(npc.anim?.sit) &&
+    seats !== null &&
+    seats.size > 0 &&
+    random() < SEAT_CHANCE &&
+    planSeat(npc, nav, seats, random, npcs, player);
+  if (!toMeal && !toNeed && !toSeat) planRoute(npc, nav, random, npcs, player);
+  // planNeed and planRoute leave what this stop is for alone.
+  npc.using = using;
+  npc.mode = 'pause';
+  const activities = npc.anim?.activities ?? [];
+  if (using) {
+    // Reach into the fridge or the stove, take a book, wash at the basin or
+    // the shower (#904); a screen, used standing, has no clip: just a while
+    // in front of it.
+    const itemType = nearestSpotType(spots, using, npc.position.x, npc.position.z);
+    const use = itemType === 'bookshelf' ? npc.anim?.pickUp : using === 'hunger' || using === 'hygiene' ? npc.anim?.interact : null;
+    if (use) {
+      npc.pause = use.getClip().duration + 0.3;
+      standStill(npc, floorY, use);
+      npc.repaintSettle = npc.pause;
+    } else {
+      npc.pause = between(random, STAND_USE_SECONDS[0], STAND_USE_SECONDS[1]);
+      standStill(npc, floorY, npc.anim?.stand[0]);
+    }
+  } else if (activities.length > 0 && random() < ACTIVITY_CHANCE) {
+    const activity = randomOf(activities, random);
+    // Only the one-shot clips are clamped (see createNpc): play those once.
+    npc.pause = activity.clampWhenFinished ? activity.getClip().duration + 0.3 : between(random, 3, 6);
+    standStill(npc, floorY, activity);
+    // The whole body moves: keep repainting with it.
+    npc.repaintSettle = npc.pause;
+  } else {
+    npc.pause = 1.5 + random() * 3;
+    standStill(npc, floorY, npc.anim ? randomOf(npc.anim.stand, random) : undefined);
+  }
+}
+
+function standStill(npc: NpcState, floorY: number, action: ThreeNS.AnimationAction | undefined): void {
+  if (npc.anim && action) {
+    crossFadeTo(npc.anim, action);
+    npc.repaintSettle = FADE_SECONDS;
+  } else if (npc.rig) {
+    poseWalk(npc.rig, 0, 0);
+    npc.group.position.y = floorY;
+  }
+}
+
+/** The player, on its feet on the sleeper's storey, came up to the sleeper's spot (#907). */
+function playerWantsSeat(npc: NpcState, player: PlayerBody | null): boolean {
+  const seat = npc.seat;
+  if (!player?.present || !seat || player.floorIndex !== npc.body.floorIndex || !Number.isNaN(player.seatX)) return false;
+  return Math.hypot(player.x - seat.x, player.z - seat.z) < PLAYER_WAKE_GAP;
+}
+
+function startWalking(npc: NpcState): void {
+  npc.using = null;
+  npc.mode = 'walk';
+  npc.pause = 0;
+  npc.stuck = 0;
+  if (npc.anim && npc.pathIndex < npc.pathLength) crossFadeTo(npc.anim, npc.anim.walk);
+}
+
+function standUp(npc: NpcState): void {
+  npc.asleep = false;
+  npc.mode = 'standUp';
+  npc.pause = 0;
+  if (!npc.anim?.sit) return;
+  npc.pause = npc.anim.sit.up.getClip().duration;
+  crossFadeTo(npc.anim, npc.anim.sit.up);
+}
+
+/**
+ * On its feet in front of the seat: step straight back out to the approach
+ * point, or, when that isn't free floor any more (the seat was moved onto
+ * it, or something put there) or the seat was given up, to the nearest spot
+ * that is.
+ */
+function leaveSeat(npc: NpcState, floorY: number, nav: NpcNav): void {
+  npc.mode = 'leaveSeat';
+  npc.stuck = 0;
+  npc.using = null;
+  npc.lift = 0;
+  npc.group.position.y = floorY;
+  const seat = npc.seat;
+  if (seat && isFreeAt(nav, seat.approachX, seat.approachZ)) {
+    npc.target.x = seat.approachX;
+    npc.target.z = seat.approachZ;
+  } else {
+    const cell = nearestFreeCell(nav, npc.position.x, npc.position.z);
+    npc.target.x = cell >= 0 ? cellX(nav, cell) : npc.position.x;
+    npc.target.z = cell >= 0 ? cellZ(nav, cell) : npc.position.z;
+  }
+  if (npc.anim) crossFadeTo(npc.anim, npc.anim.walk);
+}
+
+/** The seat was moved or deleted: give it up, standing first if sat on it. */
+function dropVanishedSeat(npc: NpcState, seats: NpcSeats, floorY: number, nav: NpcNav): void {
+  const seat = npc.seat;
+  if (!seat) return;
+  const current = seats.get(seat.key);
+  if (current && current.x === seat.x && current.z === seat.z && current.rotation === seat.rotation) return;
+  // Whatever it was heading there for, it isn't getting it there.
+  npc.seeking = null;
+  if (npc.mode === 'seated') standUp(npc);
+  else if (npc.mode === 'walk') {
+    // Still on its way, on free floor: stop where it is and pick somewhere else.
+    npc.seat = null;
+    npc.pathLength = 0;
+    npc.pathIndex = 0;
+    npc.destination = -1;
+  } else if (npc.mode === 'settle' || npc.mode === 'turn') {
+    // Stepping in, inside the seat's old footprint, which the moved seat may
+    // still cover (turned in place): step out to the nearest free floor.
+    npc.seat = null;
+    leaveSeat(npc, floorY, nav);
+  }
+  // Mid sit-down, stand-up or leaving: finish with the old seat's numbers.
+}
+
+/**
+ * The look-ahead along the route: another person (a walker, or the
+ * player) close by and roughly in front. Furniture, partitions and placed people need no look-ahead: the
+ * route already keeps clear of them, and a change to the floor re-routes
+ * every walker (`rehomeNpcs`). Allocation-free.
+ */
+export function wayAheadBlocked(npc: NpcState, npcs: readonly NpcState[], player: PlayerBody | null = null): boolean {
+  if (npc.pathIndex >= npc.pathLength) return false;
+  const dx = npc.path[npc.pathIndex * 2]! - npc.position.x;
+  const dz = npc.path[npc.pathIndex * 2 + 1]! - npc.position.z;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 1e-6) return false;
+  const ux = dx / distance;
+  const uz = dz / distance;
+  for (const other of npcs) {
+    if (other === npc) continue;
+    const ox = other.position.x - npc.position.x;
+    const oz = other.position.z - npc.position.z;
+    const gap = Math.hypot(ox, oz);
+    if (gap < 1e-6 || gap > BLOCKING_GAP) continue;
+    if ((ox * ux + oz * uz) / gap > NPC_VIEW_COS) return true;
+  }
+  // The player is a person too (#585).
+  if (player) {
+    const ox = player.x - npc.position.x;
+    const oz = player.z - npc.position.z;
+    const gap = Math.hypot(ox, oz);
+    if (gap < 1e-6 || (gap <= BLOCKING_GAP && (ox * ux + oz * uz) / gap > NPC_VIEW_COS)) return true;
+  }
+  return false;
+}
+
+/**
+ * Held too long by the player on the straight stretch into or out of a
+ * seat (#585): give the seat up and step out to the nearest free floor
+ * clear of the player instead.
+ */
+/** The bed a seat is on, null for any other seat: a bed seats one party (`lib/npc-bodies`). */
+function bedOf(seat: NpcSeat): string | null {
+  return isBedType(seat.itemType) ? seat.itemId : null;
+}
+
+function stepAroundPlayer(npc: NpcState, nav: NpcNav, player: PlayerBody): void {
+  let best = -1;
+  let bestGap = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < nav.freeCount; i++) {
+    const cell = nav.free[i]!;
+    const x = cellX(nav, cell);
+    const z = cellZ(nav, cell);
+    if (Math.hypot(player.x - x, player.z - z) < PLAYER_GAP + NPC_RADIUS) continue;
+    const gap = Math.hypot(npc.position.x - x, npc.position.z - z);
+    if (gap < bestGap) {
+      best = cell;
+      bestGap = gap;
+    }
+  }
+  npc.seat = null;
+  npc.seeking = null;
+  npc.using = null;
+  npc.mode = 'leaveSeat';
+  npc.stuck = 0;
+  if (best >= 0) {
+    npc.target.x = cellX(nav, best);
+    npc.target.z = cellZ(nav, best);
+  }
+  if (npc.anim) crossFadeTo(npc.anim, npc.anim.walk);
+}
+
+/** Whether a walker stands within reach of the player's body. */
+function onPlayer(npc: NpcState, player: PlayerBody): boolean {
+  return Math.hypot(player.x - npc.position.x, player.z - npc.position.z) < PLAYER_GAP;
+}
+
+/**
+ * Show the walkers of a shown storey that were held back because they
+ * stood on the player (#585), now that it has moved off. True when one
+ * appeared.
+ */
+function revealHeld(npcs: readonly NpcState[], player: PlayerBody | null): boolean {
+  let revealed = false;
+  for (const npc of npcs) {
+    if (npc.group.visible || (player && onPlayer(npc, player))) continue;
+    npc.group.visible = true;
+    revealed = true;
+  }
+  return revealed;
+}
+
+/** Whether moving to (x, z) takes the walker into the player, closer than it already is. */
+function bumpsPlayer(npc: NpcState, player: PlayerBody, x: number, z: number): boolean {
+  const after = Math.hypot(player.x - x, player.z - z);
+  return after < PLAYER_GAP && after < Math.hypot(player.x - npc.position.x, player.z - npc.position.z);
+}
+
+/** Where the feet stand so the sitting clip lands the hips on the seat, into `out`. */
+function sitFeet(npc: NpcState, seat: NpcSeat, out: { x: number; z: number }): void {
+  const back = SIT_HIP_BACK * npc.scale;
+  out.x = seat.x + Math.sin(seat.rotation) * back;
+  out.z = seat.z + Math.cos(seat.rotation) * back;
+}
+
+/** Lift the root so the hips meet a seat higher (or lower) than the clip's. */
+function sitLift(npc: NpcState, seat: NpcSeat): number {
+  return clamp(seat.seatHeight - SIT_SURFACE_HEIGHT * npc.scale, -0.05, 0.2);
+}
+
+function randomOf<T>(list: readonly T[], random: () => number): T {
+  return list[Math.floor(random() * list.length)] ?? list[0]!;
+}
+
+function between(random: () => number, min: number, max: number): number {
+  return min + random() * (max - min);
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}

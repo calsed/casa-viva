@@ -1,0 +1,97 @@
+name: CI
+
+# Quality gate for pull requests and pushes to main. GitHub Pages is published
+# by .github/workflows/pages.yml, which builds with BASE_PATH=/casa-viva.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Pull requests: a new push supersedes the run in progress. Main: one group
+# per commit, so no run is cancelled or dropped while queued.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Every job runs on a pinned image (#594): a floating ubuntu-latest moves to
+# a new release on GitHub's schedule and changes the build under us. Bump it
+# in its own pull request.
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # 22+: the jsdom test environment (vitest per-file, since 1.8.3)
+          # pulls an undici that needs newer Node platform internals; on
+          # Node 20 the forks worker dies with "webidl.util.markAsUncloneable
+          # is not a function".
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run typecheck
+      - run: npm run lint -- --max-warnings=0
+      - run: npm run test
+
+      # Built with the Pages basePath on every run, so a pull request checks
+      # the very build main deploys. next.config.mjs skips Next's own lint
+      # pass; the step above already ran it. Next's type check stays on as a
+      # deliberate safety net (it also guards a local `npm run build`), so
+      # each push lints once and checks types twice.
+      - run: npm run build
+        env:
+          GITHUB_PAGES: 'true'
+          BASE_PATH: /casa-viva
+          # The offline service worker's kill switch (#933): the repository
+          # variable SERVICE_WORKER=off builds a worker that removes itself
+          # and the app's caches (scripts/build-sw.mjs). Unset: offline on.
+          NEXT_PUBLIC_SERVICE_WORKER: ${{ vars.SERVICE_WORKER }}
+          # The anonymous visit count (#1037): the repository variable
+          # GOATCOUNTER is the site code; unset builds no counter at all.
+          NEXT_PUBLIC_GOATCOUNTER: ${{ vars.GOATCOUNTER }}
+
+      # The Content-Security-Policy meta, hashed from this build's inline
+      # scripts (#445). Idempotent, so it is safe if the build ran it too.
+      - name: Add the Content-Security-Policy
+        run: node scripts/add-csp.mjs
+        env:
+          # The re-run must name the visit count's origin too (#1037), or it
+          # would replace the build's policy with one that blocks the beacons.
+          NEXT_PUBLIC_GOATCOUNTER: ${{ vars.GOATCOUNTER }}
+
+      # Gzip sizes against scripts/bundle-budget.json (#732): first-load JS,
+      # the largest chunk and the CSS, as a table in the job summary.
+      # Report-only for its first sprint: over budget is a warning
+      # annotation, not a failure. Once the numbers have held still across
+      # that sprint's CI runs (module ids, #594), drop --report-only so going
+      # over fails the job; a deliberate increase then edits the JSON in the
+      # same pull request.
+      - name: Check the bundle budget
+        run: npm run check:bundle -- --report-only
+
+      # The built site in headless Chrome with software WebGL (#561): /, the
+      # 404 page and the one-reload chunk recovery, failing on console and
+      # page errors, failed requests, HTTP errors and CSP violations. The
+      # runner's preinstalled Chrome is driven by playwright-core, so no
+      # browser is downloaded. Report-only until it has run green for a
+      # while: a failure, the driver's install included (a registry blip),
+      # shows as an annotation without failing the job or the deploy.
+      - name: Smoke-test the export
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          SMOKE_BROWSER_CHANNEL: chrome
+        run: |
+          npm i --no-save --no-audit --no-fund playwright-core@1.64.1
+          npm run test:smoke
